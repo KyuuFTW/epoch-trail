@@ -27,6 +27,7 @@
   "author": "Epoch Trail Team",
   "license": "MIT",
   "dependencies": {
+    "@sapphi-red/web-noise-suppressor": "^0.4.1",
     "clsx": "^2.1.1",
     "fix-webm-duration": "^1.0.6",
     "lucide-react": "^1.16.0",

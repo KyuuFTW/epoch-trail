@@ -1,3 +1,7 @@
+import { RnnoiseWorkletNode } from '@sapphi-red/web-noise-suppressor';
+import rnnoiseWorkletCode from '@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?raw';
+import rnnoiseWasmAsset from '@sapphi-red/web-noise-suppressor/rnnoise.wasm?inline';
+import rnnoiseSimdWasmAsset from '@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?inline';
 import { AudioConfig, AudioDevice } from '../types';
 
 export interface SeparatedAudioTracks {
@@ -6,6 +10,23 @@ export interface SeparatedAudioTracks {
 }
 
 const NOISE_GATE_WORKLET_NAME = 'epoch-noise-gate';
+const WASM_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3,
+  2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+function decodeInlineWasmAsset(asset: string): ArrayBuffer | null {
+  if (!asset.startsWith('data:')) return null;
+  const commaIndex = asset.indexOf(',');
+  if (commaIndex === -1) return null;
+  const base64 = asset.slice(commaIndex + 1);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
 
 const NOISE_GATE_WORKLET_CODE = `
 class EpochNoiseGateProcessor extends AudioWorkletProcessor {
@@ -14,8 +35,9 @@ class EpochNoiseGateProcessor extends AudioWorkletProcessor {
     this.enabled = true;
     this.thresholdDb = -42;
     this.currentGain = 1.0;
-    this.isGateOpen = true;
+    this.isGateOpen = false;
     this.holdFramesRemaining = 0;
+    this.openConfirmFrames = 0;
     this.meterFrames = 0;
     this.peakDb = -80;
 
@@ -58,24 +80,51 @@ class EpochNoiseGateProcessor extends AudioWorkletProcessor {
     if (db > this.peakDb) this.peakDb = db;
 
     const holdSamples = Math.round(sampleRate * 0.12);
-    const attackCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.008));
-    const releaseCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.045));
+    const closeThresholdDb = this.thresholdDb - 4;
+    // Require ~14ms sustained signal for borderline levels to reject short static/key clicks
+    const requiredConfirmFrames = Math.max(1, Math.round((sampleRate * 0.014) / Math.max(1, frameCount)));
+    const attackCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.006));
+    const releaseCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.05));
 
     let targetGain = 1.0;
     if (this.enabled) {
-      if (db >= this.thresholdDb) {
-        this.holdFramesRemaining = holdSamples;
-        this.isGateOpen = true;
-        targetGain = 1.0;
-      } else if (this.holdFramesRemaining > 0) {
-        this.holdFramesRemaining = Math.max(0, this.holdFramesRemaining - frameCount);
-        this.isGateOpen = true;
-        targetGain = 1.0;
+      if (this.isGateOpen) {
+        this.openConfirmFrames = 0;
+        if (db >= closeThresholdDb) {
+          this.holdFramesRemaining = holdSamples;
+          targetGain = 1.0;
+        } else if (this.holdFramesRemaining > 0) {
+          this.holdFramesRemaining = Math.max(0, this.holdFramesRemaining - frameCount);
+          targetGain = 1.0;
+        } else {
+          this.isGateOpen = false;
+          targetGain = 0.0;
+        }
+      } else if (db >= this.thresholdDb) {
+        // Clear voice transients (+6 dB over threshold) open immediately; borderline ripples must sustain
+        if (db >= this.thresholdDb + 6) {
+          this.openConfirmFrames = 0;
+          this.holdFramesRemaining = holdSamples;
+          this.isGateOpen = true;
+          targetGain = 1.0;
+        } else {
+          this.openConfirmFrames++;
+          if (this.openConfirmFrames >= requiredConfirmFrames) {
+            this.openConfirmFrames = 0;
+            this.holdFramesRemaining = holdSamples;
+            this.isGateOpen = true;
+            targetGain = 1.0;
+          } else {
+            targetGain = 0.0;
+          }
+        }
       } else {
+        this.openConfirmFrames = 0;
         this.isGateOpen = false;
         targetGain = 0.0;
       }
     } else {
+      this.openConfirmFrames = 0;
       this.isGateOpen = true;
       targetGain = 1.0;
     }
@@ -115,11 +164,12 @@ export class AudioMixerService {
   private micGainNode: GainNode | null = null;
   private micGateGainNode: GainNode | null = null;
   private micGateWorkletNode: AudioWorkletNode | null = null;
+  private micRnnoiseNode: RnnoiseWorkletNode | null = null;
   private destinationNode: MediaStreamAudioDestinationNode | null = null;
   private micAnalyser: AnalyserNode | null = null;
-  private micHighPassNode: BiquadFilterNode | null = null;
-  private micHighShelfNode: BiquadFilterNode | null = null;
+  private micFilterNodes: AudioNode[] = [];
   private micCompressorNode: DynamicsCompressorNode | null = null;
+  private rnnoiseWasmBuffer: ArrayBuffer | null = null;
   private levelIntervalId: number | null = null;
   private levelListeners: ((data: { level: number; isGateOpen: boolean; db: number }) => void)[] = [];
   private gameLevelListeners: ((data: { level: number; db: number }) => void)[] = [];
@@ -138,6 +188,7 @@ export class AudioMixerService {
     isGameAudioMuted: false,
     isMicMuted: false,
     micNoiseSuppression: true,
+    micEchoCancellation: true,
     noiseGateEnabled: true,
     noiseGateThresholdDb: -42,
     antiStaticFilter: true,
@@ -256,11 +307,14 @@ export class AudioMixerService {
   private async initFilteredMicTrack(): Promise<MediaStreamTrack | null> {
     try {
       const useAiNoiseSuppression = this.config.micNoiseSuppression && !this.config.bypassAudioFilters;
+      const useEchoCancellation = Boolean(this.config.micEchoCancellation && !this.config.bypassAudioFilters);
+      const configuredRate = this.config.audioSampleRate || 48_000;
+      const preferRnnoise = useAiNoiseSuppression && configuredRate === 48_000;
       const micConstraints: MediaTrackConstraints = {
-        // Never enable WebRTC echoCancellation alongside WASAPI loopback audio;
-        // AEC3 fights playback audio and causes robotic artifacts and dropouts.
-        echoCancellation: false,
-        noiseSuppression: useAiNoiseSuppression,
+        echoCancellation: useEchoCancellation,
+        // Use full-band 48kHz RNNoise neural suppression when running at 48kHz;
+        // fall back to Chromium WebRTC noiseSuppression for other sample rates.
+        noiseSuppression: useAiNoiseSuppression && !preferRnnoise,
         autoGainControl: false,
       };
       if (this.config.micDeviceId && this.config.micDeviceId !== 'default') {
@@ -282,7 +336,6 @@ export class AudioMixerService {
         return rawMicTrack;
       }
 
-      const configuredRate = this.config.audioSampleRate || 48_000;
       const micTrackRate = rawMicTrack.getSettings()?.sampleRate;
       const targetSampleRate = configuredRate > 48_000
         ? (micTrackRate === 44_100 || micTrackRate === 48_000 ? micTrackRate : 48_000)
@@ -323,36 +376,31 @@ export class AudioMixerService {
 
       let lastMicNode: AudioNode = this.micSourceNode;
 
-      // Apply Anti-Static, Hum Removal, and Voice Leveler DSP strictly on the isolated Mic track
+      // 1. Anti-Static & Multi-Stage Mains Hum Removal before AI/Gate so 50/60Hz harmonics never hold the gate open
       if (this.config.antiStaticFilter && !this.config.bypassAudioFilters) {
-        // 1. High-pass filter at 85Hz: Cuts 50/60Hz AC electrical hum & fan rumble
-        this.micHighPassNode = this.audioContext.createBiquadFilter();
-        this.micHighPassNode.type = 'highpass';
-        this.micHighPassNode.frequency.value = 85;
-        this.micHighPassNode.Q.value = 0.707;
+        lastMicNode = this.attachAntiStaticFilterChain(lastMicNode);
+      }
 
-        // 2. High-shelf filter at 13.5kHz: Soft roll-off (-3.5dB) to tame USB preamp hiss
-        this.micHighShelfNode = this.audioContext.createBiquadFilter();
-        this.micHighShelfNode.type = 'highshelf';
-        this.micHighShelfNode.frequency.value = 13500;
-        this.micHighShelfNode.gain.value = -3.5;
+      // 2. Neural RNNoise AI Noise Cancellation (removes keyboard typing, clicks, fans & static hiss)
+      if (useAiNoiseSuppression) {
+        lastMicNode = await this.attachRnnoiseNode(lastMicNode);
+      }
 
-        // 3. Transparent Voice Leveler Compressor
+      // 3. Place transparent voice leveler compressor after gate output (or directly before micGainNode)
+      let postGateTarget: AudioNode = this.micGainNode;
+      if (this.config.antiStaticFilter && !this.config.bypassAudioFilters) {
         this.micCompressorNode = this.audioContext.createDynamicsCompressor();
         this.micCompressorNode.threshold.value = -22;
         this.micCompressorNode.knee.value = 10;
         this.micCompressorNode.ratio.value = 3;
         this.micCompressorNode.attack.value = 0.004;
         this.micCompressorNode.release.value = 0.12;
-
-        lastMicNode.connect(this.micHighPassNode);
-        this.micHighPassNode.connect(this.micHighShelfNode);
-        this.micHighShelfNode.connect(this.micCompressorNode);
-        lastMicNode = this.micCompressorNode;
+        this.micCompressorNode.connect(this.micGainNode);
+        postGateTarget = this.micCompressorNode;
       }
 
-      // Attach Adaptive Noise Gate on the audio thread (pre-gain, never post-gate)
-      const gateAttached = await this.attachNoiseGate(lastMicNode);
+      // 4. Adaptive Noise Gate on the audio thread (pre-compressor, pre-gain)
+      const gateAttached = await this.attachNoiseGate(lastMicNode, postGateTarget);
       if (!gateAttached) {
         this.micAnalyser = this.audioContext.createAnalyser();
         this.micAnalyser.fftSize = 256;
@@ -365,7 +413,7 @@ export class AudioMixerService {
 
         lastMicNode.connect(this.micAnalyser);
         lastMicNode.connect(this.micGateGainNode);
-        this.micGateGainNode.connect(this.micGainNode);
+        this.micGateGainNode.connect(postGateTarget);
         this.startFallbackLevelMonitoring();
       }
 
@@ -379,7 +427,104 @@ export class AudioMixerService {
     }
   }
 
-  private async attachNoiseGate(lastMicNode: AudioNode): Promise<boolean> {
+  private attachAntiStaticFilterChain(sourceNode: AudioNode): AudioNode {
+    if (!this.audioContext) return sourceNode;
+
+    const createHighPass = (frequency: number): BiquadFilterNode => {
+      const node = this.audioContext!.createBiquadFilter();
+      node.type = 'highpass';
+      node.frequency.value = frequency;
+      node.Q.value = 0.707;
+      return node;
+    };
+
+    const createHumNotch = (frequency: number, gainDb: number): BiquadFilterNode => {
+      const node = this.audioContext!.createBiquadFilter();
+      node.type = 'peaking';
+      node.frequency.value = frequency;
+      node.Q.value = 10;
+      node.gain.value = gainDb;
+      return node;
+    };
+
+    // Cascaded 24 dB/oct high-pass at 100 Hz strongly cuts 50/60 Hz mains hum & desk rumble
+    const hp1 = createHighPass(100);
+    const hp2 = createHighPass(100);
+
+    // Narrow harmonic attenuators for 50 Hz (100/150 Hz) and 60 Hz (120/180 Hz) ground-loop hum
+    const notch100 = createHumNotch(100, -12);
+    const notch120 = createHumNotch(120, -12);
+    const notch150 = createHumNotch(150, -12);
+    const notch180 = createHumNotch(180, -10);
+
+    // Gentle high-shelf above 8 kHz to tame analog/USB preamp static hiss while keeping vocal clarity
+    const highShelf = this.audioContext.createBiquadFilter();
+    highShelf.type = 'highshelf';
+    highShelf.frequency.value = 8000;
+    highShelf.gain.value = -4.5;
+
+    const chain: BiquadFilterNode[] = [hp1, hp2, notch100, notch120, notch150, notch180, highShelf];
+    let prev: AudioNode = sourceNode;
+    for (const node of chain) {
+      prev.connect(node);
+      this.micFilterNodes.push(node);
+      prev = node;
+    }
+    return prev;
+  }
+
+  private async loadRnnoiseWasmBinary(): Promise<ArrayBuffer> {
+    if (this.rnnoiseWasmBuffer) {
+      return this.rnnoiseWasmBuffer;
+    }
+    const supportsSimd = typeof WebAssembly !== 'undefined' && WebAssembly.validate(WASM_SIMD_PROBE);
+    const asset = supportsSimd ? rnnoiseSimdWasmAsset : rnnoiseWasmAsset;
+    const decoded = decodeInlineWasmAsset(asset);
+    if (decoded) {
+      this.rnnoiseWasmBuffer = decoded;
+      return decoded;
+    }
+    const resp = await fetch(asset);
+    const buf = await resp.arrayBuffer();
+    this.rnnoiseWasmBuffer = buf;
+    return buf;
+  }
+
+  private async attachRnnoiseNode(sourceNode: AudioNode): Promise<AudioNode> {
+    if (!this.audioContext || !this.audioContext.audioWorklet || this.audioContext.sampleRate !== 48_000) {
+      return sourceNode;
+    }
+
+    let workletUrl: string | null = null;
+    try {
+      const wasmBinary = await this.loadRnnoiseWasmBinary();
+      if (!this.audioContext) return sourceNode;
+
+      const blob = new Blob([rnnoiseWorkletCode], { type: 'application/javascript' });
+      workletUrl = URL.createObjectURL(blob);
+      await this.audioContext.audioWorklet.addModule(workletUrl);
+
+      if (!this.audioContext) return sourceNode;
+
+      // Pass a fresh copy of wasmBinary because AudioWorklet constructor transfers/detaches buffers
+      this.micRnnoiseNode = new RnnoiseWorkletNode(this.audioContext, {
+        maxChannels: 2,
+        wasmBinary: wasmBinary.slice(0),
+      });
+      sourceNode.connect(this.micRnnoiseNode);
+      return this.micRnnoiseNode;
+    } catch (err) {
+      console.warn('RNNoise AudioWorklet unavailable, continuing without neural suppressor:', err);
+      this.micRnnoiseNode = null;
+      return sourceNode;
+    } finally {
+      if (workletUrl) {
+        URL.revokeObjectURL(workletUrl);
+      }
+    }
+  }
+
+  private async attachNoiseGate(lastMicNode: AudioNode, targetNode: AudioNode): Promise<boolean> {
     if (!this.audioContext || !this.micGainNode || !this.audioContext.audioWorklet) {
       return false;
     }
@@ -421,7 +566,7 @@ export class AudioMixerService {
       };
 
       lastMicNode.connect(this.micGateWorkletNode);
-      this.micGateWorkletNode.connect(this.micGainNode);
+      this.micGateWorkletNode.connect(targetNode);
       return true;
     } catch (err) {
       console.warn('AudioWorklet noise gate unavailable, using fallback gate:', err);
@@ -507,6 +652,10 @@ export class AudioMixerService {
     this.config.micNoiseSuppression = enabled;
   }
 
+  public setMicEchoCancellation(enabled: boolean): void {
+    this.config.micEchoCancellation = enabled;
+  }
+
   public setNoiseGateEnabled(enabled: boolean): void {
     this.config.noiseGateEnabled = enabled;
     this.syncGateWorkletConfig();
@@ -589,10 +738,18 @@ export class AudioMixerService {
   }
 
   private closeAudioContextOnly(): void {
+    if (this.micRnnoiseNode) {
+      try {
+        this.micRnnoiseNode.destroy();
+      } catch {
+        // ignore
+      }
+    }
+
     const nodes: Array<AudioNode | null> = [
       this.micSourceNode,
-      this.micHighPassNode,
-      this.micHighShelfNode,
+      ...this.micFilterNodes,
+      this.micRnnoiseNode,
       this.micCompressorNode,
       this.micGateWorkletNode,
       this.micGateGainNode,
@@ -623,13 +780,13 @@ export class AudioMixerService {
     }
     this.audioContext = null;
     this.micSourceNode = null;
+    this.micFilterNodes = [];
+    this.micRnnoiseNode = null;
     this.micGainNode = null;
     this.micGateGainNode = null;
     this.micGateWorkletNode = null;
     this.destinationNode = null;
     this.micAnalyser = null;
-    this.micHighPassNode = null;
-    this.micHighShelfNode = null;
     this.micCompressorNode = null;
   }
 

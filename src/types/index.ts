@@ -38,6 +38,7 @@ export interface AudioConfig {
   isGameAudioMuted: boolean;
   isMicMuted: boolean;
   micNoiseSuppression: boolean;
+  micEchoCancellation: boolean; // Acoustic Echo Cancellation (removes headset/speaker bleed & feedback)
   noiseGateEnabled: boolean; // Automatic silence floor when not talking (eliminates hiss)
   noiseGateThresholdDb: number; // in dB, default: -42 dB
   antiStaticFilter: boolean; // Multi-stage 80Hz rumble + high-shelf static hum filter

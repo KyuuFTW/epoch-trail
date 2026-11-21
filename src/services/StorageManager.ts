@@ -37,7 +37,8 @@ const DEFAULT_AUDIO: AudioConfig = {
   audioSourceMode: 'system',
   isGameAudioMuted: false,
   isMicMuted: false,
-  micNoiseSuppression: true, // Chromium WebRTC AI noise suppression for microphone
+  micNoiseSuppression: true, // Neural RNNoise AI noise suppression for microphone
+  micEchoCancellation: true, // Acoustic Echo Cancellation for headset/speaker bleed & feedback
   noiseGateEnabled: true, // Smooth noise gate to eliminate room hiss and static when silent
   noiseGateThresholdDb: -42, // -42 dB threshold
   antiStaticFilter: true, // 80Hz rumble cut + anti-hiss shaping

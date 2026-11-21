@@ -869,6 +869,7 @@ export const App: React.FC = () => {
     const audioGraphChanged = mergedAudioConfig.micDeviceId !== previousAudioConfig.micDeviceId
       || (!mergedAudioConfig.isMicMuted && isBuffering && !audioMixer.hasLiveMic())
       || mergedAudioConfig.micNoiseSuppression !== previousAudioConfig.micNoiseSuppression
+      || mergedAudioConfig.micEchoCancellation !== previousAudioConfig.micEchoCancellation
       || mergedAudioConfig.antiStaticFilter !== previousAudioConfig.antiStaticFilter
       || mergedAudioConfig.bypassAudioFilters !== previousAudioConfig.bypassAudioFilters
       || mergedAudioConfig.audioSampleRate !== previousAudioConfig.audioSampleRate

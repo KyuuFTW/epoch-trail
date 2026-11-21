@@ -126,6 +126,34 @@ export class RollingBufferService {
   }
 
   /**
+   * Acquires display capture while explicitly disabling Chromium WebRTC audio
+   * processing (AGC, NS, AEC) so WASAPI loopback keeps stereo channels and fixed gain.
+   */
+  private async requestDisplayMediaStream(videoConstraints: MediaTrackConstraints): Promise<MediaStream> {
+    const rawSystemAudioConstraints: MediaTrackConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: { ideal: 2 },
+    };
+
+    try {
+      return await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: rawSystemAudioConstraints,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'OverconstrainedError' || err.name === 'TypeError')) {
+        return await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: true,
+        });
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Start screen capture and rolling memory buffer
    */
   public async startCapture(sourceConfig?: CaptureSourceConfig): Promise<boolean> {
@@ -167,13 +195,10 @@ export class RollingBufferService {
         }
 
         try {
-          this.rawVideoStream = await navigator.mediaDevices.getDisplayMedia({
-            video: {
-              width: { ideal: maxWidth },
-              height: { ideal: maxHeight },
-              frameRate: { ideal: targetFps, max: targetFps },
-            },
-            audio: true,
+          this.rawVideoStream = await this.requestDisplayMediaStream({
+            width: { ideal: maxWidth },
+            height: { ideal: maxHeight },
+            frameRate: { ideal: targetFps, max: targetFps },
           });
           this.activeSourceLabel = this.captureSource.sourceName || (this.captureSource.mode === 'window' ? 'Selected Window' : 'Selected Display');
           const aTracks = this.rawVideoStream ? this.rawVideoStream.getAudioTracks() : [];
@@ -204,14 +229,11 @@ export class RollingBufferService {
         }
       } else {
         try {
-          this.rawVideoStream = await navigator.mediaDevices.getDisplayMedia({
-            video: {
-              width: { ideal: maxWidth },
-              height: { ideal: maxHeight },
-              frameRate: { ideal: targetFps, max: targetFps },
-              displaySurface: this.captureSource.mode === 'window' ? 'window' : 'monitor',
-            },
-            audio: true,
+          this.rawVideoStream = await this.requestDisplayMediaStream({
+            width: { ideal: maxWidth },
+            height: { ideal: maxHeight },
+            frameRate: { ideal: targetFps, max: targetFps },
+            displaySurface: this.captureSource.mode === 'window' ? 'window' : 'monitor',
           });
           this.activeSourceLabel = 'Screen / Desktop';
           const aTracks = this.rawVideoStream ? this.rawVideoStream.getAudioTracks() : [];

@@ -591,61 +591,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Zap className="w-3.5 h-3.5 text-cyan-400" />
                       <span className="text-xs font-bold text-white">Microphone Static & Noise Elimination DSP</span>
                     </div>
-                    <span className="text-[10px] text-cyan-400 font-mono">Zero Static / Studio Clean</span>
+                    <span className={`text-[10px] font-mono ${audioConfig.bypassAudioFilters ? 'text-amber-400 font-bold' : 'text-cyan-400'}`}>
+                      {audioConfig.bypassAudioFilters ? 'BYPASSED (RAW MODE ACTIVE)' : 'Zero Static / Studio Clean'}
+                    </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {/* Anti-Static 80Hz & Hum Filter Toggle */}
+                  {audioConfig.bypassAudioFilters && (
+                    <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/40 text-[10px] text-amber-200 flex items-center justify-between gap-2">
+                      <span>Studio Raw Mode (RAW ON) is enabled below — all microphone filters and noise gate are currently bypassed.</span>
+                      <button
+                        onClick={() => setAudioConfig(prev => ({ ...prev, bypassAudioFilters: false }))}
+                        className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-bold shrink-0"
+                      >
+                        Enable Filters
+                      </button>
+                    </div>
+                  )}
+
+                  <div className={`grid grid-cols-1 sm:grid-cols-3 gap-3 ${audioConfig.bypassAudioFilters ? 'opacity-50' : ''}`}>
+                    {/* Anti-Static 100Hz & Hum Harmonic Filter Toggle */}
                     <button
                       onClick={() => setAudioConfig(prev => ({
                         ...prev,
                         antiStaticFilter: !prev.antiStaticFilter,
                       }))}
                       disabled={audioConfig.isMicMuted}
-                      className={`p-2.5 rounded-xl border text-left transition-colors flex items-center justify-between ${
-                        audioConfig.antiStaticFilter
+                      className={`p-2.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-2 ${
+                        audioConfig.antiStaticFilter && !audioConfig.bypassAudioFilters
                           ? 'bg-cyan-950/60 border-cyan-500/50 text-white'
                           : 'bg-black/40 border-white/10 text-gray-400'
                       } disabled:opacity-40`}
                     >
                       <div>
                         <div className="text-xs font-bold">Anti-Static & Hum Filter</div>
-                        <div className="text-[9px] text-gray-400 mt-0.5">80Hz ground-loop cut + high-shelf hiss removal</div>
+                        <div className="text-[9px] text-gray-400 mt-0.5">100Hz cut, 50/60Hz harmonic notches & hiss shelf</div>
                       </div>
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
-                        audioConfig.antiStaticFilter ? 'bg-cyan-500/20 text-cyan-300' : 'bg-white/10 text-gray-400'
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                        audioConfig.bypassAudioFilters
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : audioConfig.antiStaticFilter
+                          ? 'bg-cyan-500/20 text-cyan-300'
+                          : 'bg-white/10 text-gray-400'
                       }`}>
-                        {audioConfig.antiStaticFilter ? 'ON' : 'OFF'}
+                        {audioConfig.bypassAudioFilters ? 'BYPASSED' : audioConfig.antiStaticFilter ? 'ON' : 'OFF'}
                       </span>
                     </button>
 
-                    {/* AI Noise Cancellation Toggle */}
+                    {/* Neural AI Noise Cancellation Toggle */}
                     <button
                       onClick={() => setAudioConfig(prev => ({
                         ...prev,
                         micNoiseSuppression: !prev.micNoiseSuppression,
                       }))}
                       disabled={audioConfig.isMicMuted}
-                      className={`p-2.5 rounded-xl border text-left transition-colors flex items-center justify-between ${
-                        audioConfig.micNoiseSuppression
+                      className={`p-2.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-2 ${
+                        audioConfig.micNoiseSuppression && !audioConfig.bypassAudioFilters
                           ? 'bg-emerald-950/60 border-emerald-500/50 text-white'
                           : 'bg-black/40 border-white/10 text-gray-400'
                       } disabled:opacity-40`}
                     >
                       <div>
                         <div className="text-xs font-bold">AI Noise Cancellation</div>
-                        <div className="text-[9px] text-gray-400 mt-0.5">Filters out background fans, AC, & typing</div>
+                        <div className="text-[9px] text-gray-400 mt-0.5">Neural RNNoise filters typing, clicks, fans & static</div>
                       </div>
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
-                        audioConfig.micNoiseSuppression ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-gray-400'
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                        audioConfig.bypassAudioFilters
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : audioConfig.micNoiseSuppression
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-white/10 text-gray-400'
                       }`}>
-                        {audioConfig.micNoiseSuppression ? 'ON' : 'OFF'}
+                        {audioConfig.bypassAudioFilters ? 'BYPASSED' : audioConfig.micNoiseSuppression ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+
+                    {/* Headset Echo Cancellation (AEC) Toggle */}
+                    <button
+                      onClick={() => setAudioConfig(prev => ({
+                        ...prev,
+                        micEchoCancellation: !prev.micEchoCancellation,
+                      }))}
+                      disabled={audioConfig.isMicMuted}
+                      className={`p-2.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-2 ${
+                        audioConfig.micEchoCancellation && !audioConfig.bypassAudioFilters
+                          ? 'bg-violet-950/60 border-violet-500/50 text-white'
+                          : 'bg-black/40 border-white/10 text-gray-400'
+                      } disabled:opacity-40`}
+                    >
+                      <div>
+                        <div className="text-xs font-bold">Headset Echo Cancel</div>
+                        <div className="text-[9px] text-gray-400 mt-0.5">Stops headset audio bleeding/feeding back into mic</div>
+                      </div>
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                        audioConfig.bypassAudioFilters
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : audioConfig.micEchoCancellation
+                          ? 'bg-violet-500/20 text-violet-300'
+                          : 'bg-white/10 text-gray-400'
+                      }`}>
+                        {audioConfig.bypassAudioFilters ? 'BYPASSED' : audioConfig.micEchoCancellation ? 'ON' : 'OFF'}
                       </span>
                     </button>
                   </div>
 
                   {/* Adaptive Noise Gate Slider */}
-                  <div className="p-3 rounded-xl bg-black/40 border border-white/5 space-y-2">
+                  <div className={`p-3 rounded-xl bg-black/40 border border-white/5 space-y-2 ${audioConfig.bypassAudioFilters ? 'opacity-50' : ''}`}>
                     <div className="flex items-center justify-between text-xs">
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-white">Adaptive Noise Gate</span>
@@ -655,10 +705,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             noiseGateEnabled: !prev.noiseGateEnabled,
                           }))}
                           className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
-                            audioConfig.noiseGateEnabled ? 'bg-cyan-500/20 text-cyan-300' : 'bg-white/10 text-gray-400'
+                            audioConfig.bypassAudioFilters
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : audioConfig.noiseGateEnabled
+                              ? 'bg-cyan-500/20 text-cyan-300'
+                              : 'bg-white/10 text-gray-400'
                           }`}
                         >
-                          {audioConfig.noiseGateEnabled ? 'ENABLED' : 'DISABLED'}
+                          {audioConfig.bypassAudioFilters ? 'BYPASSED' : audioConfig.noiseGateEnabled ? 'ENABLED' : 'DISABLED'}
                         </button>
                       </div>
                       <span className="font-mono text-cyan-400 font-bold">
@@ -672,7 +726,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       max="-20"
                       step="1"
                       value={audioConfig.noiseGateThresholdDb ?? -42}
-                      disabled={!audioConfig.noiseGateEnabled || audioConfig.isMicMuted}
+                      disabled={!audioConfig.noiseGateEnabled || audioConfig.isMicMuted || audioConfig.bypassAudioFilters}
                       onChange={e => {
                         const val = Number(e.target.value);
                         setAudioConfig(prev => ({ ...prev, noiseGateThresholdDb: val }));
@@ -808,19 +862,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   {/* Audio Processing & Enhancement Bypass Toggle */}
-                  <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 flex items-start justify-between gap-4">
+                  <div className={`p-3.5 rounded-xl bg-black/40 border flex items-start justify-between gap-4 ${
+                    audioConfig.bypassAudioFilters ? 'border-amber-500/40' : 'border-white/10'
+                  }`}>
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">
-                        <Zap className="w-3.5 h-3.5 text-cyan-400" />
+                        <Zap className={`w-3.5 h-3.5 ${audioConfig.bypassAudioFilters ? 'text-amber-400' : 'text-cyan-400'}`} />
                         <span className="text-xs font-bold text-white">Bypass Voice DSP / Studio Raw Audio Mode</span>
                         <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
-                          audioConfig.bypassAudioFilters ? 'bg-cyan-500/20 text-cyan-300' : 'bg-white/10 text-gray-400'
+                          audioConfig.bypassAudioFilters ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300'
                         }`}>
-                          {audioConfig.bypassAudioFilters ? 'ENABLED (RAW STUDIO)' : 'DISABLED'}
+                          {audioConfig.bypassAudioFilters ? 'RAW (FILTERS BYPASSED)' : 'DSP FILTERS ACTIVE'}
                         </span>
                       </div>
                       <p className="text-[10px] text-gray-400 leading-relaxed">
-                        Disables aggressive Chromium speech gating, auto-gain compression, and frequency cutoffs so game audio and studio microphones retain 100% of their original frequency spectrum and dynamic range.
+                        Bypasses all microphone DSP (Hum Filter, AI Noise Cancellation, Echo Cancel, and Noise Gate) for unprocessed studio mic capture. System & Game audio is always captured raw with zero DSP.
                       </p>
                     </div>
 
@@ -828,8 +884,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onClick={() => setAudioConfig(prev => ({ ...prev, bypassAudioFilters: !prev.bypassAudioFilters }))}
                       className={`px-3 py-1.5 rounded-lg text-xs font-bold font-mono transition-colors shrink-0 ${
                         audioConfig.bypassAudioFilters
-                          ? 'bg-cyan-600 hover:bg-cyan-500 text-white shadow-md shadow-cyan-600/30'
-                          : 'bg-white/10 hover:bg-white/20 text-gray-300'
+                          ? 'bg-amber-600 hover:bg-amber-500 text-white shadow-md shadow-amber-600/30'
+                          : 'bg-cyan-600/80 hover:bg-cyan-500 text-white shadow-md shadow-cyan-600/20'
                       }`}
                     >
                       {audioConfig.bypassAudioFilters ? 'RAW ON' : 'FILTER ON'}
