@@ -10,15 +10,16 @@ This document explains the technical architecture, design decisions, and optimiz
 graph TD
     A[Electron Main Process] -->|Global Hotkeys / Tray / Protocols| B[Chromium Renderer Window]
     B --> C[Screen & Audio Capture]
-    C -->|Desktop Video + Loopback Audio| D[Mp4RollingEncoder]
+    C -->|Desktop Video + Raw WASAPI Loopback| D[Mp4RollingEncoder]
     C -->|Microphone Stream| E[AudioMixer DSP Engine]
-    E -->|Anti-Static + Noise Gate + Mixed Audio| D
-    D -->|Circular RAM Buffer| F[In-Memory Video Chunks]
-    F -->|On Clip Hotkey| G[MP4 Muxer / Disk Vault Storage]
+    E -->|Isolated Filtered Mic Track| D
+    D -->|Circular RAM Buffer| F[In-Memory Video & Audio Chunks]
+    F -->|On Clip Hotkey| G[MP4 Muxer & Companion .m4a Tracks]
     G -->|Extract Companion JPG| H[.epoch_thumbnails/ Cache]
+    G -->|Save Companion Audio| L[.epoch_audio/ Cache]
     G -->|HTTP 206 Range Stream| I[Tactical Review & Telestrator]
     I -->|Canvas Drawing Overlay| J[Frame-Anchored Vector Annotations]
-    I -->|Lossless In/Out Slicing| K[Export Engine]
+    I -->|Offline Mix / In-Out Trim| K[Export Engine]
 ```
 
 ---
@@ -75,3 +76,28 @@ graph TD
     - *Start / Stop Rolling Buffer*
     - *Open Clip Vault Folder*
     - *Quit Epoch Trail* (Performs full graceful cleanup).
+
+---
+
+### 2.6 Separated System & Microphone Capture Tracks
+- **Architecture**: `AudioMixerService.prepareAudioTracks()` keeps Windows/System WASAPI loopback (`gameAudioTrack`) and microphone input (`micAudioTrack`) on completely independent pipelines rather than mixing them live in a single Web Audio graph.
+- **Raw System Audio Preservation**:
+  - `RollingBufferService.requestDisplayMediaStream()` explicitly passes `{ echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } }` to `navigator.mediaDevices.getDisplayMedia()`.
+  - Without explicit false flags on `getDisplayMedia` audio, Chromium's WebRTC audio processor can attach to the loopback stream, downmix stereo desktop audio to 1-channel mono, and apply Automatic Gain Control (AGC) that pumps quiet desktop audio levels unpredictably.
+- **Independent Storage & Mixing**:
+  - `Mp4RollingEncoder` maintains separate `gameRing` and `micRing` chunk buffers in RAM.
+  - On clip capture, companion `.game.m4a` and `.mic.m4a` files are saved alongside the `.mp4` in `.epoch_audio/`, enabling independent mute/solo track review in the player (`App.tsx`) and selective track inclusion in `ExportEngine`.
+  - The embedded `.mp4` audio track is produced offline via `Mp4RollingEncoder.mixAudioBlobsOffline()` with sample-accurate start offset alignment and `softLimitAudio()` headroom limiting.
+
+---
+
+### 2.7 High-Refresh Frame Pacing & VFR MP4 Timescale (`57600 Hz`)
+- **Capture Pacing on High-Refresh Displays (e.g., 144 Hz ➔ 60 FPS)**:
+  - Passing `frameRate: { ideal: 60, max: 60 }` to `getDisplayMedia()` on a 144 Hz monitor (`6.94 ms` vsync) causes Chromium's `VideoTrackAdapter` to reject frames arriving slightly under `16.67 ms`, collapsing 60 FPS capture down to ~32–48 FPS with heavy judder.
+  - Instead, `RollingBufferService` requests `frameRate: { ideal: targetFps }` and `Mp4RollingEncoder.readVideoFrames()` paces excess frames with a deadline accumulator (`targetIntervalUs = 1_000_000 / requestedFrameRate`) and a `25%` early arrival tolerance window. Frames outside the target cadence are closed immediately before encoding, while `VideoEncoder` is configured for `Math.min(detectedTrackRate, requestedFrameRate)` so bitrate and H.264 level match the target FPS.
+- **High-Precision MP4 Timescale**:
+  - Passing `video.frameRate` to `mp4-muxer` sets the MP4 `mdhd` timescale to that integer (e.g., `60` ticks/sec = `16.67 ms`/tick), which quantizes variable frame intervals coarsely and can round `< 8.33 ms` intervals to `0`-tick `stts` entries—drifting video duration away from 48 kHz audio.
+  - `Mp4RollingEncoder.snapshot()` omits `video.frameRate` in `new Muxer(...)`, letting `mp4-muxer` default to `timescale = 57600` (`17.36 µs`/tick). This provides exact integer representation for 30, 60, 120, and 144 Hz frame intervals while keeping `Mp4Snapshot.frameRate` for UI frame-stepping.
+- **Synchronized Encoder Clock Origin**:
+  - `Mp4RollingEncoder.start()` completes async video and audio codec negotiation (`selectVideoConfigs()`, `selectAudioSetupForTrack()`) before creating `MediaStreamTrackProcessor` readers and starting the read loops on a shared `sessionStartPerfMs`.
+  - `videoInputOriginUs` and `videoBaseOffsetUs` are latched only after `videoEncoder.state === 'configured'` and a frame passes pacing and queue guards (and are cleared in `resetVideoAttempt()`), preventing dropped pre-init frames from skewing the A/V origin.

@@ -198,7 +198,7 @@ export class RollingBufferService {
           this.rawVideoStream = await this.requestDisplayMediaStream({
             width: { ideal: maxWidth },
             height: { ideal: maxHeight },
-            frameRate: { ideal: targetFps, max: targetFps },
+            frameRate: { ideal: targetFps },
           });
           this.activeSourceLabel = this.captureSource.sourceName || (this.captureSource.mode === 'window' ? 'Selected Window' : 'Selected Display');
           const aTracks = this.rawVideoStream ? this.rawVideoStream.getAudioTracks() : [];
@@ -232,7 +232,7 @@ export class RollingBufferService {
           this.rawVideoStream = await this.requestDisplayMediaStream({
             width: { ideal: maxWidth },
             height: { ideal: maxHeight },
-            frameRate: { ideal: targetFps, max: targetFps },
+            frameRate: { ideal: targetFps },
             displaySurface: this.captureSource.mode === 'window' ? 'window' : 'monitor',
           });
           this.activeSourceLabel = 'Screen / Desktop';
@@ -253,7 +253,7 @@ export class RollingBufferService {
 
       videoTrack = this.rawVideoStream.getVideoTracks()[0];
       const trackSettings = videoTrack.getSettings();
-      this.actualFrameRate = Math.max(1, Math.round(trackSettings.frameRate || targetFps));
+      this.actualFrameRate = Math.max(1, Math.min(targetFps, Math.round(trackSettings.frameRate || targetFps)));
       this.actualWidth = trackSettings.width || maxWidth;
       this.actualHeight = trackSettings.height || maxHeight;
       videoTrack.contentHint = 'motion';

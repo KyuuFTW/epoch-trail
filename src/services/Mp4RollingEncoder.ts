@@ -305,6 +305,7 @@ export class Mp4RollingEncoder {
   private sessionStartPerfMs = 0;
   private videoInputOriginUs: number | null = null;
   private videoBaseOffsetUs = 0;
+  private nextCaptureTargetUs: number | null = null;
   private lastVideoChunkAt = 0;
 
   constructor(durationSeconds: number, requestedFrameRate: number) {
@@ -331,20 +332,12 @@ export class Mp4RollingEncoder {
     const settings = videoTrack.getSettings();
     this.width = Math.max(2, Math.floor((settings.width || 1920) / 2) * 2);
     this.height = Math.max(2, Math.floor((settings.height || 1080) / 2) * 2);
-    this.configuredFrameRate = normalizeFrameRate(settings.frameRate, this.requestedFrameRate);
+    const detectedTrackRate = normalizeFrameRate(settings.frameRate, this.requestedFrameRate);
+    this.configuredFrameRate = Math.min(detectedTrackRate, this.requestedFrameRate);
 
     const videoConfigs = await this.selectVideoConfigs();
 
     const Processor = (globalThis as any).MediaStreamTrackProcessor as TrackProcessorConstructor;
-    const videoProcessor = new Processor<VideoFrame>({ track: videoTrack, maxBufferSize: 2 });
-    this.videoReader = videoProcessor.readable.getReader();
-
-    this.running = true;
-    this.sessionStartPerfMs = performance.now();
-    this.videoInputOriginUs = null;
-    this.videoBaseOffsetUs = 0;
-    this.videoReadTask = this.readVideoFrames();
-
     const separatedTracks: SeparatedAudioTracks = audioInput instanceof MediaStreamTrack
       ? { gameAudioTrack: audioInput, micAudioTrack: null }
       : {
@@ -352,14 +345,35 @@ export class Mp4RollingEncoder {
           micAudioTrack: audioInput?.micAudioTrack ?? null,
         };
 
+    let gameAudioSetup: { config: AudioEncoderConfig; codec: 'aac' | 'opus' } | null = null;
+    let micAudioSetup: { config: AudioEncoderConfig; codec: 'aac' | 'opus' } | null = null;
     if (globalThis.AudioEncoder && globalThis.EncodedAudioChunk) {
       const targetBitrate = audioMixer.getConfig().audioBitrate || 256_000;
       if (separatedTracks.gameAudioTrack?.readyState === 'live') {
-        await this.startSeparatedAudioRing(this.gameRing, separatedTracks.gameAudioTrack, Processor, targetBitrate);
+        gameAudioSetup = await this.selectAudioSetupForTrack(separatedTracks.gameAudioTrack, targetBitrate);
       }
       if (separatedTracks.micAudioTrack?.readyState === 'live') {
-        await this.startSeparatedAudioRing(this.micRing, separatedTracks.micAudioTrack, Processor, targetBitrate);
+        micAudioSetup = await this.selectAudioSetupForTrack(separatedTracks.micAudioTrack, targetBitrate);
       }
+    }
+
+    // Start video and audio track processors together after async codec negotiation
+    // so all streams share the same sessionStartPerfMs clock origin.
+    this.running = true;
+    this.sessionStartPerfMs = performance.now();
+    this.videoInputOriginUs = null;
+    this.videoBaseOffsetUs = 0;
+    this.nextCaptureTargetUs = null;
+
+    const videoProcessor = new Processor<VideoFrame>({ track: videoTrack, maxBufferSize: 2 });
+    this.videoReader = videoProcessor.readable.getReader();
+    this.videoReadTask = this.readVideoFrames();
+
+    if (gameAudioSetup && separatedTracks.gameAudioTrack?.readyState === 'live') {
+      this.startSeparatedAudioRing(this.gameRing, separatedTracks.gameAudioTrack, Processor, gameAudioSetup);
+    }
+    if (micAudioSetup && separatedTracks.micAudioTrack?.readyState === 'live') {
+      this.startSeparatedAudioRing(this.micRing, separatedTracks.micAudioTrack, Processor, micAudioSetup);
     }
 
     let startupFailure: Error | null = null;
@@ -399,6 +413,7 @@ export class Mp4RollingEncoder {
   public resume(): void {
     if (!this.paused) return;
     this.paused = false;
+    this.nextCaptureTargetUs = null;
     this.lastKeyframeTimestamp = Number.NEGATIVE_INFINITY;
   }
 
@@ -522,11 +537,20 @@ export class Mp4RollingEncoder {
       embeddedChunks = micWindowChunks;
     }
 
-    const measuredDurationUs = Math.max(
-      ...videoChunks.map(chunk => chunk.timestamp + (chunk.duration || 0)),
-      ...gameWindowChunks.map(chunk => chunk.timestamp + (chunk.duration || 0)),
-      ...micWindowChunks.map(chunk => chunk.timestamp + (chunk.duration || 0)),
-    ) - startTimestamp;
+    let maxEndTimestamp = startTimestamp;
+    for (const chunk of videoChunks) {
+      const end = chunk.timestamp + (chunk.duration || 0);
+      if (end > maxEndTimestamp) maxEndTimestamp = end;
+    }
+    for (const chunk of gameWindowChunks) {
+      const end = chunk.timestamp + (chunk.duration || 0);
+      if (end > maxEndTimestamp) maxEndTimestamp = end;
+    }
+    for (const chunk of micWindowChunks) {
+      const end = chunk.timestamp + (chunk.duration || 0);
+      if (end > maxEndTimestamp) maxEndTimestamp = end;
+    }
+    const measuredDurationUs = maxEndTimestamp - startTimestamp;
     const durationSeconds = Math.max(0.001, measuredDurationUs / 1_000_000);
 
     const hasEmbeddedAudio = embeddedChunks.length > 0;
@@ -541,7 +565,6 @@ export class Mp4RollingEncoder {
         codec: 'avc',
         width: this.width,
         height: this.height,
-        frameRate: outputFrameRate,
       },
       ...(hasEmbeddedAudio
         ? {
@@ -826,6 +849,7 @@ export class Mp4RollingEncoder {
     this.sessionStartPerfMs = 0;
     this.videoInputOriginUs = null;
     this.videoBaseOffsetUs = 0;
+    this.nextCaptureTargetUs = null;
     this.lastVideoChunkAt = 0;
     this.resolveStartupReady = null;
     this.rejectStartupReady = null;
@@ -886,12 +910,10 @@ export class Mp4RollingEncoder {
     return supportedConfigs;
   }
 
-  private async startSeparatedAudioRing(
-    ring: SeparatedTrackRing,
+  private async selectAudioSetupForTrack(
     track: MediaStreamTrack,
-    Processor: TrackProcessorConstructor,
     targetBitrate: number,
-  ): Promise<void> {
+  ): Promise<{ config: AudioEncoderConfig; codec: 'aac' | 'opus' } | null> {
     try {
       const settings = track.getSettings();
       const rawRate = settings.sampleRate || 48_000;
@@ -899,10 +921,23 @@ export class Mp4RollingEncoder {
 
       const selected = await selectSupportedAudioConfig(rawRate, trackChannels, targetBitrate);
       if (!selected) {
-        console.warn(`No supported AudioEncoder config for ${ring.kind} track.`);
-        return;
+        console.warn('No supported AudioEncoder config for track.');
+        return null;
       }
+      return selected;
+    } catch (error) {
+      console.warn('Unable to select audio encoder config:', error);
+      return null;
+    }
+  }
 
+  private startSeparatedAudioRing(
+    ring: SeparatedTrackRing,
+    track: MediaStreamTrack,
+    Processor: TrackProcessorConstructor,
+    selected: { config: AudioEncoderConfig; codec: 'aac' | 'opus' },
+  ): void {
+    try {
       ring.codec = selected.codec;
       ring.sampleRate = selected.config.sampleRate;
       ring.channels = selected.config.numberOfChannels;
@@ -930,23 +965,42 @@ export class Mp4RollingEncoder {
   }
 
   private async readVideoFrames(): Promise<void> {
+    const targetIntervalUs = 1_000_000 / Math.max(1, this.requestedFrameRate);
+    // 25% early window avoids 144Hz (6.94ms) collapsing to ~32 FPS when pacing 60 FPS
+    const earlyToleranceUs = targetIntervalUs * 0.25;
+
     try {
       while (this.running && this.videoReader) {
         const { value: frame, done } = await this.videoReader.read();
         if (done || !frame) break;
 
         try {
-          if (this.videoInputOriginUs === null) {
-            this.videoInputOriginUs = frame.timestamp;
-            this.videoBaseOffsetUs = Math.max(0, Math.round((performance.now() - this.sessionStartPerfMs) * 1000));
-          }
           if (this.paused || !this.videoEncoder || this.videoEncoder.state !== 'configured') continue;
+
+          const timestamp = frame.timestamp;
+          if (this.nextCaptureTargetUs === null) {
+            this.nextCaptureTargetUs = timestamp + targetIntervalUs;
+          } else {
+            if (timestamp < this.nextCaptureTargetUs - earlyToleranceUs) {
+              continue;
+            }
+            if (timestamp - this.nextCaptureTargetUs > targetIntervalUs * 2) {
+              this.nextCaptureTargetUs = timestamp + targetIntervalUs;
+            } else {
+              this.nextCaptureTargetUs += targetIntervalUs;
+            }
+          }
+
           if (this.videoEncoder.encodeQueueSize > 8) {
             this.droppedFrames++;
             continue;
           }
 
-          const timestamp = frame.timestamp;
+          if (this.videoInputOriginUs === null) {
+            this.videoInputOriginUs = timestamp;
+            this.videoBaseOffsetUs = Math.max(0, Math.round((performance.now() - this.sessionStartPerfMs) * 1000));
+          }
+
           const keyFrame = !Number.isFinite(this.lastKeyframeTimestamp)
             || timestamp - this.lastKeyframeTimestamp >= 1_000_000;
           this.videoEncoder.encode(frame, { keyFrame });
@@ -1148,6 +1202,9 @@ export class Mp4RollingEncoder {
   private resetVideoAttempt(): void {
     this.videoChunks = [];
     this.videoDecoderConfig = null;
+    this.videoInputOriginUs = null;
+    this.videoBaseOffsetUs = 0;
+    this.nextCaptureTargetUs = null;
     this.lastKeyframeTimestamp = Number.NEGATIVE_INFINITY;
     this.encoderError = null;
     this.startupReadyPromise = new Promise<void>((resolve, reject) => {
